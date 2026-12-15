@@ -1,0 +1,134 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      libv2ray_tag:
+        description: 'AndroidLibXrayLite release tag that contains libv2ray.aar'
+        required: false
+        default: 'v26.9.9'
+        type: string
+
+permissions:
+  contents: write   # only used to attach the APK to a release when you push a v* tag
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  # Pinned on purpose. The app calls Libv2ray.newCoreController, startLoop(config, fd) and
+  # measureOutboundDelay, which match this release. "latest" can change that API and break the build.
+  LIBV2RAY_TAG: ${{ inputs.libv2ray_tag || 'v26.9.9' }}
+
+jobs:
+  apk:
+    name: Build release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # The project has no Gradle wrapper, so install the Gradle version that AGP 8.7 needs (8.9+).
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+
+      # Best effort only: GitHub's image already ships these and Gradle can also fetch them itself.
+      - name: Prepare Android SDK
+        run: |
+          SDKM="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKM" ]; then
+            yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+            "$SDKM" --install "platforms;android-35" "build-tools;34.0.0" > /dev/null 2>&1 || true
+          else
+            echo "sdkmanager not found - Gradle will download missing SDK parts by itself"
+          fi
+
+      - name: Download libv2ray.aar
+        run: |
+          set -euo pipefail
+          if ! [[ "$LIBV2RAY_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Invalid libv2ray tag: $LIBV2RAY_TAG"
+            exit 1
+          fi
+          mkdir -p app/libs
+          url="https://github.com/2dust/AndroidLibXrayLite/releases/download/${LIBV2RAY_TAG}/libv2ray.aar"
+          echo "Downloading $url"
+          curl -fL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 -o app/libs/libv2ray.aar "$url"
+          unzip -tq app/libs/libv2ray.aar
+          ls -lh app/libs/libv2ray.aar
+
+      # Optional: sign with your own key. Add the repository secrets XE_KEYSTORE_BASE64,
+      # XE_KEYSTORE_PASSWORD, XE_KEY_ALIAS and XE_KEY_PASSWORD. If any of them is missing,
+      # the bundled community key (app/xe.p12) is used instead.
+      - name: Configure signing key
+        env:
+          KS_B64: ${{ secrets.XE_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.XE_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.XE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.XE_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ] && [ -n "$KS_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/xe-release.p12"
+            {
+              echo "XE_KEYSTORE_FILE=$RUNNER_TEMP/xe-release.p12"
+              echo "XE_KEYSTORE_PASSWORD=$KS_PASS"
+              echo "XE_KEY_ALIAS=$KS_ALIAS"
+              echo "XE_KEY_PASSWORD=$KEY_PASS"
+            } >> "$GITHUB_ENV"
+            echo "Signing with your own key"
+          else
+            echo "Signing with the bundled community key (app/xe.p12)"
+          fi
+
+      - name: Build release APK
+        run: |
+          gradle --version
+          gradle assembleRelease --stacktrace
+
+      - name: Collect APK
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*.apk)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one APK, found ${#apks[@]}"
+            ls -R app/build/outputs || true
+            exit 1
+          fi
+          name="Xe-${GITHUB_REF_NAME//\//-}-arm64.apk"
+          cp "${apks[0]}" "$name"
+          echo "APK_NAME=$name" >> "$GITHUB_ENV"
+          ls -lh "$name"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Xe-apk
+          path: ${{ env.APK_NAME }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$APK_NAME" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$APK_NAME" --title "Xe $GITHUB_REF_NAME" --generate-notes
+          fi
+          
